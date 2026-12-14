@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bannerfall — The Sunken Vale</title>
+<style>
+ html,body{margin:0;height:100%;background:#14100d;display:flex;align-items:center;justify-content:center;font-family:Georgia,serif}
+ canvas{width:min(1280px,100vw);height:auto;box-shadow:0 18px 70px #000;border-radius:10px;cursor:pointer}
+</style></head><body>
+<canvas id="cv" width="1280" height="800" aria-label="Bannerfall turn-based tactics game"></canvas>
+<script>
+'use strict';
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=1280,H=800,COLS=12,ROWS=9,T=64,BX=24,BY=92;
+const MAP=[
+ '....FF..~^^.',
+ '..F.....~...',
+ '.V..FF..~..#',
+ '.....^^.~...',
+ '..F.....=...',
+ '....FF..~.F.',
+ '.^^.....~...',
+ '...F..V.~.F.',
+ '....FF..~^^.'];
+const TERRAIN={
+ '.':{name:'Meadow',cost:1,def:0,avo:0,col:'#7d9b4e',col2:'#6d8a42'},
+ 'F':{name:'Pinewood',cost:2,def:1,avo:15,col:'#49683a',col2:'#3d5a30'},
+ '^':{name:'Highland',cost:2,def:1,avo:10,col:'#9a8a5c',col2:'#87764e'},
+ '~':{name:'River',cost:99,def:0,avo:0,col:'#2e6f8e',col2:'#25607d'},
+ '=':{name:'Stone Bridge',cost:1,def:0,avo:0,col:'#8d8578',col2:'#7a7264'},
+ '#':{name:'Raven Fort',cost:2,def:2,avo:20,col:'#6e6257',col2:'#5d5349'},
+ 'V':{name:'Village',cost:1,def:1,avo:10,col:'#8fa354',col2:'#7d9047'}};
+let seed=20261214;
+function rnd(){seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;}
+function hash(x,y){let n=(x*374761393+y*668265263)^0x5bf03635;n=(n^(n>>13))*1274126177;return ((n^(n>>16))>>>0)/4294967295;}
+const CLASSES={
+ Knight:{icon:'⚔',move:4,min:1,max:1,hp:27,atk:9,def:5,spd:6,col:'#315f9e',cloak:'#244a7d',desc:'Sword · holds the line'},
+ Archer:{icon:'➶',move:4,min:2,max:3,hp:20,atk:8,def:2,spd:9,col:'#3e7d46',cloak:'#2c5c33',desc:'Longbow · range 2–3'},
+ Mage:{icon:'✦',move:3,min:2,max:2,hp:18,atk:11,def:1,spd:7,col:'#7b3f98',cloak:'#5d2d76',desc:'Ember tome · splash fire'},
+ Cleric:{icon:'✚',move:4,min:1,max:2,hp:19,atk:5,def:2,spd:8,col:'#c8a13a',cloak:'#a37f27',desc:'Mend staff · heals allies'},
+ Rider:{icon:'♞',move:6,min:1,max:1,hp:24,atk:9,def:3,spd:11,col:'#b0522e',cloak:'#8a3d20',desc:'Lance · charges far'},
+ Brigand:{icon:'🪓',move:4,min:1,max:1,hp:23,atk:8,def:2,spd:7,col:'#7a3b32',cloak:'#5c2b24',desc:'Axe'},
+ Hexer:{icon:'☾',move:3,min:2,max:2,hp:17,atk:10,def:1,spd:6,col:'#4a3558',cloak:'#372740',desc:'Hex tome'},
+ Warlord:{icon:'♜',move:3,min:1,max:1,hp:36,atk:11,def:5,spd:5,col:'#33302e',cloak:'#1e1c1a',desc:'Boss · Raven Fort'}};
+let uid=0;
+function unit(name,cls,side,x,y,lv){const c=CLASSES[cls];return{id:uid++,name,cls,side,x,y,lv:lv||1,
+ hp:c.hp+(lv-1)*2,maxhp:c.hp+(lv-1)*2,atk:c.atk+Math.floor((lv-1)/2),def:c.def,spd:c.spd,
+ move:c.move,min:c.min,max:c.max,acted:false,moved:false,xp:0,alive:true};}
+let units=[],turn=1,phase='player',selected=null,hover=null,cursor={x:1,y:4};
+let log=[],floaters=[],particles=[],banner=null,gameOver=null,stats={dealt:0,taken:0,kills:0,healed:0};
+let abilityMode=false,animating=false,time=0;
+function setup(){
+ units=[
+  unit('Rowan','Knight','player',1,4,3),unit('Sera','Archer','player',0,2,3),
+  unit('Mira','Mage','player',0,6,3),unit('Tomas','Cleric','player',1,7,2),
+  unit('Bryn','Rider','player',2,5,3),
+  unit('Garr','Brigand','enemy',9,3,2),unit('Vex','Archer','enemy',10,5,2),
+  unit('Morra','Hexer','enemy',10,1,3),unit('Husk','Brigand','enemy',9,6,2),
+  unit('Pike','Rider','enemy',10,7,2),unit('Lord Raven','Warlord','enemy',11,2,5)];
+ turn=1;phase='player';selected=null;gameOver=null;stats={dealt:0,taken:0,kills:0,healed:0};
+ log=['Chapter I — rout the Raven host.','Rowan must survive. Villages mend +6 HP.','Click a blue unit, then a lit tile.'];
+}
+const at=(x,y)=>units.find(u=>u.alive&&u.x===x&&u.y===y);
+const terr=(x,y)=>TERRAIN[MAP[y][x]];
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+function say(s){log.push(s);if(log.length>7)log.shift();}
+function reachable(u){
+ const best=new Map(),q=[{x:u.x,y:u.y,c:0}];best.set(u.x+','+u.y,0);
+ while(q.length){q.sort((a,b)=>a.c-b.c);const n=q.shift();
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const x=n.x+dx,y=n.y+dy;
+   if(x<0||y<0||x>=COLS||y>=ROWS)continue;const t=terr(x,y);if(t.cost>20)continue;
+   const o=at(x,y);if(o&&o.side!==u.side)continue;
+   const c=n.c+t.cost;if(c>u.move)continue;const k=x+','+y;
+   if(best.has(k)&&best.get(k)<=c)continue;best.set(k,c);q.push({x,y,c});}}
+ for(const[k]of[...best]){const[x,y]=k.split(',').map(Number);const o=at(x,y);if(o&&o!==u)best.delete(k);}
+ return best;}
+function targetsFrom(u,x,y){return units.filter(v=>v.alive&&v.side!==u.side&&
+ Math.abs(v.x-x)+Math.abs(v.y-y)>=u.min&&Math.abs(v.x-x)+Math.abs(v.y-y)<=u.max);}
+function forecast(a,d){const t=terr(d.x,d.y);
+ const dmg=Math.max(1,a.atk+((a.cls==='Rider'&&a.moved)?2:0)-d.def-t.def);
+ const hit=Math.max(35,Math.min(98,88-t.avo+(a.spd-d.spd)*2));
+ const back=dist(a,d)>=d.min&&dist(a,d)<=d.max;
+ const cdmg=back?Math.max(1,d.atk-a.def-terr(a.x,a.y).def):0;
+ return{dmg,hit,crit:Math.max(0,(a.spd-d.spd)*2),cdmg,chit:back?Math.max(35,88-terr(a.x,a.y).avo):0};}
+function floater(x,y,text,col){floaters.push({x:BX+x*T+32,y:BY+y*T+8,text,col,t:0});}
+function burst(x,y,col,n){for(let i=0;i<(n||22);i++)particles.push({x:BX+x*T+32,y:BY+y*T+32,
+ vx:(rnd()-.5)*5,vy:-rnd()*4-1,t:0,col,r:2+rnd()*3});}
+let audio=null;
+function beep(f,d,type){try{audio=audio||new(window.AudioContext||window.webkitAudioContext)();
+ const o=audio.createOscillator(),g=audio.createGain();o.type=type||'triangle';o.frequency.value=f;
+ g.gain.setValueAtTime(.06,audio.currentTime);g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+(d||.12));
+ o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+(d||.12));}catch(e){}}
+function gainXp(u,n){if(!u.alive||u.side!=='player')return;u.xp+=n;
+ if(u.xp>=30){u.xp-=30;u.lv++;u.maxhp+=2;u.hp+=2;u.atk++;say(u.name+' reaches level '+u.lv+'! ATK +1.');burst(u.x,u.y,'#ffd95e',30);}}
+function strike(a,d,isCounter){
+ const f=forecast(a,d),hit=isCounter?f.chit:f.hit,dmg=isCounter?f.cdmg:f.dmg;
+ if(rnd()*100>hit){floater(d.x,d.y,'MISS','#e8e2d4');say(a.name+' misses '+d.name+'.');beep(180,.08,'sine');return 0;}
+ const crit=rnd()*100<f.crit,total=crit?dmg*2:dmg;
+ d.hp-=total;floater(d.x,d.y,(crit?'CRIT ':'')+'-'+total,crit?'#ffd95e':'#ff7a5c');
+ burst(d.x,d.y,d.side==='enemy'?'#ff9a5c':'#7ab8ff',crit?34:18);beep(crit?620:320,.14,'sawtooth');
+ if(a.side==='player')stats.dealt+=total;else stats.taken+=total;
+ say(a.name+' hits '+d.name+' for '+total+(crit?' (critical!)':'')+'.');
+ if(d.hp<=0){d.alive=false;d.hp=0;say(d.name+' falls!');burst(d.x,d.y,'#ffffff',40);
+  if(a.side==='player'&&d.side==='enemy')stats.kills++;gainXp(a,22);}
+ return total;}
+function attack(a,d){
+ strike(a,d,false);
+ if(a.cls==='Mage'){ // ember splash on neighbours of the target
+  for(const v of units.filter(v=>v.alive&&v.side!==a.side&&v!==d&&dist(v,d)===1)){
+   v.hp-=3;floater(v.x,v.y,'-3 splash','#ffb05c');say('Ember splash scorches '+v.name+'.');
+   if(v.hp<=0){v.alive=false;v.hp=0;if(a.side==='player')stats.kills++;}}}
+ if(d.alive&&dist(a,d)>=d.min&&dist(a,d)<=d.max&&a.alive)strike(d,a,true);
+ gainXp(a,10);a.acted=true;checkEnd();}
+function heal(a,d){const n=Math.min(12,d.maxhp-d.hp);d.hp+=n;stats.healed+=n;
+ floater(d.x,d.y,'+'+n,'#8dff9a');burst(d.x,d.y,'#8dff9a',24);say(a.name+' mends '+d.name+' for '+n+'.');
+ gainXp(a,14);a.acted=true;beep(740,.18,'sine');}
+function checkEnd(){
+ if(!units.find(u=>u.alive&&u.side==='enemy'))gameOver={win:true};
+ else if(!units.find(u=>u.name==='Rowan'&&u.alive)||!units.find(u=>u.alive&&u.side==='player'))gameOver={win:false};
+ if(gameOver)banner={text:gameOver.win?'VICTORY':'DEFEAT',t:0};}
+function endPlayerTurn(){
+ if(phase!=='player'||animating||gameOver)return;phase='enemy';selected=null;abilityMode=false;
+ banner={text:'ENEMY PHASE',t:0};say('— Enemy phase, turn '+turn+' —');draw();
+ setTimeout(enemyTurn,650);}
+function enemyTurn(){
+ const foes=units.filter(u=>u.alive&&u.side==='enemy').sort((a,b)=>b.spd-a.spd);let i=0;
+ animating=true;
+ (function step(){
+  if(gameOver||i>=foes.length){animating=false;
+   if(!gameOver){turn++;phase='player';
+    for(const u of units){u.acted=false;u.moved=false;
+     if(u.alive&&MAP[u.y][u.x]==='V'&&u.hp<u.maxhp){u.hp=Math.min(u.maxhp,u.hp+6);floater(u.x,u.y,'+6 village','#8dff9a');}}
+    banner={text:'TURN '+turn+' — YOUR MOVE',t:0};say('— Turn '+turn+': your move —');}
+   draw();return;}
+  const e=foes[i++];if(!e.alive){step();return;}
+  const prey=units.filter(u=>u.alive&&u.side==='player');
+  if(!prey.length){checkEnd();step();return;}
+  const reach=reachable(e);let best=null;
+  for(const k of reach.keys()){const[x,y]=k.split(',').map(Number);
+   for(const p of prey){const d=Math.abs(p.x-x)+Math.abs(p.y-y);
+    const canHit=d>=e.min&&d<=e.max;
+    const score=(canHit?1000:0)-d*10+terr(x,y).def*6+(p.hp<=forecast(e,p).dmg?500:0)-p.hp;
+    if(!best||score>best.score)best={x,y,p,score,canHit};}}
+  if(best){e.x=best.x;e.y=best.y;e.moved=true;
+   if(best.canHit&&best.p.alive)attack(e,best.p);}
+  e.acted=true;draw();setTimeout(step,520);})();}
+function playerClick(x,y){
+ if(phase!=='player'||animating||gameOver)return;cursor={x,y};const o=at(x,y);
+ if(selected&&abilityMode){
+  if(o&&o.side==='player'&&o!==selected&&dist(selected,o)<=2){heal(selected,o);selected=null;abilityMode=false;draw();return;}
+  abilityMode=false;}
+ if(selected&&o&&o.side==='enemy'&&targetsFrom(selected,selected.x,selected.y).includes(o)){
+  attack(selected,o);selected=null;draw();return;}
+ if(o&&o.side==='player'&&!o.acted){selected=o;beep(520,.06);draw();return;}
+ if(selected&&!selected.moved&&reachable(selected).has(x+','+y)){
+  selected.x=x;selected.y=y;selected.moved=true;beep(300,.07);draw();return;}
+ if(selected&&x===selected.x&&y===selected.y){selected.acted=true;say(selected.name+' waits.');selected=null;draw();}}
+cv.addEventListener('click',e=>{const r=cv.getBoundingClientRect();
+ const mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
+ if(gameOver){setup();draw();return;}
+ if(mx>1000&&my>640&&mx<1256&&my<688){endPlayerTurn();return;}
+ if(mx>816&&my>640&&mx<992&&my<688&&selected){selected.acted=true;say(selected.name+' waits.');selected=null;draw();return;}
+ if(mx>816&&my>596&&mx<1256&&my<636&&selected&&selected.cls==='Cleric'){abilityMode=true;say('Choose an ally within 2 tiles to mend.');draw();return;}
+ const x=Math.floor((mx-BX)/T),y=Math.floor((my-BY)/T);
+ if(x>=0&&x<COLS&&y>=0&&y<ROWS)playerClick(x,y);});
+cv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect();
+ const mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
+ const x=Math.floor((mx-BX)/T),y=Math.floor((my-BY)/T);
+ hover=(x>=0&&x<COLS&&y>=0&&y<ROWS)?{x,y}:null;draw();});
+addEventListener('keydown',e=>{
+ if(e.key==='e'||e.key==='E')endPlayerTurn();
+ if(e.key==='Escape'){selected=null;abilityMode=false;}
+ if(e.key==='Tab'){e.preventDefault();const free=units.filter(u=>u.alive&&u.side==='player'&&!u.acted);
+  if(free.length){selected=free[(free.indexOf(selected)+1)%free.length];cursor={x:selected.x,y:selected.y};}}
+ if(e.key.startsWith('Arrow')){e.preventDefault();
+  cursor.x=Math.max(0,Math.min(COLS-1,cursor.x+(e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0)));
+  cursor.y=Math.max(0,Math.min(ROWS-1,cursor.y+(e.key==='ArrowDown'?1:e.key==='ArrowUp'?-1:0)));}
+ if(e.key==='Enter')playerClick(cursor.x,cursor.y);
+ draw();});
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function text(s,x,y,size,col,align,weight){ctx.fillStyle=col;ctx.font=(weight||'')+' '+size+'px Georgia,serif';
+ ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);}
+function drawTile(x,y){
+ const px=BX+x*T,py=BY+y*T,ch=MAP[y][x],t=TERRAIN[ch];
+ const g=ctx.createLinearGradient(px,py,px,py+T);g.addColorStop(0,t.col);g.addColorStop(1,t.col2);
+ ctx.fillStyle=g;ctx.fillRect(px,py,T,T);
+ ctx.strokeStyle='rgba(20,26,14,.35)';ctx.strokeRect(px+.5,py+.5,T-1,T-1);
+ for(let i=0;i<7;i++){const hx=px+6+hash(x*9+i,y)*52,hy=py+6+hash(x,y*9+i)*52;
+  ctx.fillStyle=hash(i,x+y)>.5?'rgba(255,255,220,.10)':'rgba(0,0,0,.10)';
+  ctx.fillRect(hx,hy,3,2);}
+ if(ch==='F'){for(const[ox,oy,s]of[[18,40,1],[40,30,.8],[30,50,.7]]){
+   ctx.fillStyle='#2c4a26';ctx.beginPath();ctx.moveTo(px+ox,py+oy-26*s);
+   ctx.lineTo(px+ox-11*s,py+oy);ctx.lineTo(px+ox+11*s,py+oy);ctx.fill();
+   ctx.fillStyle='#4a3520';ctx.fillRect(px+ox-2,py+oy,4,7);}}
+ if(ch==='^'){ctx.fillStyle='#7c6c46';ctx.beginPath();ctx.moveTo(px+8,py+50);
+  ctx.lineTo(px+30,py+14);ctx.lineTo(px+54,py+50);ctx.fill();
+  ctx.fillStyle='#e8e0c8';ctx.beginPath();ctx.moveTo(px+23,py+25);ctx.lineTo(px+30,py+14);ctx.lineTo(px+37,py+25);ctx.fill();}
+ if(ch==='~'){ctx.strokeStyle='rgba(190,235,255,.75)';ctx.lineWidth=2;
+  for(let i=0;i<3;i++){ctx.beginPath();
+   for(let j=0;j<=4;j++)ctx.lineTo(px+6+j*13,py+16+i*16+Math.sin(time/500+j+x)*2);ctx.stroke();}ctx.lineWidth=1;}
+ if(ch==='='){ctx.fillStyle='#9a9182';ctx.fillRect(px,py+12,T,40);
+  ctx.strokeStyle='#5d564a';for(let i=0;i<5;i++){ctx.beginPath();ctx.moveTo(px+i*16,py+12);ctx.lineTo(px+i*16,py+52);ctx.stroke();}
+  ctx.fillStyle='#6e675b';ctx.fillRect(px,py+8,T,5);ctx.fillRect(px,py+51,T,5);}
+ if(ch==='#'){ctx.fillStyle='#57504a';ctx.fillRect(px+8,py+18,48,38);
+  ctx.fillStyle='#6b635b';for(let i=0;i<4;i++)ctx.fillRect(px+8+i*13,py+10,9,12);
+  ctx.fillStyle='#2c2824';ctx.fillRect(px+26,py+34,12,22);
+  ctx.fillStyle='#8e2f26';ctx.beginPath();ctx.moveTo(px+32,py+2);ctx.lineTo(px+48,py+7);ctx.lineTo(px+32,py+12);ctx.fill();}
+ if(ch==='V'){ctx.fillStyle='#e4d3a8';ctx.fillRect(px+14,py+30,36,24);
+  ctx.fillStyle='#9c4a2e';ctx.beginPath();ctx.moveTo(px+10,py+32);ctx.lineTo(px+32,py+14);ctx.lineTo(px+54,py+32);ctx.fill();
+  ctx.fillStyle='#4a3520';ctx.fillRect(px+27,py+40,10,14);}}
+function drawUnit(u){
+ const px=BX+u.x*T+32,py=BY+u.y*T+34,c=CLASSES[u.cls];
+ ctx.fillStyle='rgba(0,0,0,.32)';ctx.beginPath();ctx.ellipse(px,py+22,19,6,0,0,7);ctx.fill();
+ const bob=u.acted?0:Math.sin(time/420+u.id*1.7)*1.6;
+ ctx.fillStyle=u.acted?'#5a5a52':c.cloak;ctx.beginPath();
+ ctx.moveTo(px,py-16+bob);ctx.quadraticCurveTo(px+17,py-4+bob,px+14,py+21);
+ ctx.lineTo(px-14,py+21);ctx.quadraticCurveTo(px-17,py-4+bob,px,py-16+bob);ctx.fill();
+ ctx.fillStyle=u.acted?'#6d6d64':c.col;ctx.beginPath();
+ ctx.moveTo(px,py-13+bob);ctx.quadraticCurveTo(px+11,py-2+bob,px+9,py+19);
+ ctx.lineTo(px-9,py+19);ctx.quadraticCurveTo(px-11,py-2+bob,px,py-13+bob);ctx.fill();
+ ctx.fillStyle='#e9d9a8';ctx.fillRect(px-9,py+6+bob,18,3);
+ text(c.icon,px,py+0+bob,13,'#fff6da','center','bold');
+ ctx.fillStyle='#e8b98d';ctx.beginPath();ctx.arc(px,py-20+bob,8,0,7);ctx.fill();
+ ctx.fillStyle=u.side==='player'?'#d8c27a':'#3a3632';ctx.beginPath();
+ ctx.arc(px,py-22+bob,8.5,Math.PI,0);ctx.fill();ctx.fillRect(px-8.5,py-23+bob,17,3);
+ if(u.cls==='Warlord'){ctx.strokeStyle='#191919';ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(px-8,py-27+bob);ctx.lineTo(px-15,py-36+bob);
+  ctx.moveTo(px+8,py-27+bob);ctx.lineTo(px+15,py-36+bob);ctx.stroke();ctx.lineWidth=1;}
+ ctx.strokeStyle='#e8e2d4';ctx.lineWidth=2.4;ctx.beginPath();
+ if(u.cls==='Archer'){ctx.arc(px+15,py-2+bob,13,-1.2,1.2);}
+ else if(u.cls==='Mage'||u.cls==='Hexer'||u.cls==='Cleric'){ctx.moveTo(px+13,py+16);ctx.lineTo(px+17,py-24+bob);}
+ else{ctx.moveTo(px+12,py+10);ctx.lineTo(px+22,py-16+bob);}
+ ctx.stroke();ctx.lineWidth=1;
+ if(u.cls==='Mage'||u.cls==='Hexer'){ctx.fillStyle=u.cls==='Mage'?'#ffb05c':'#b98cff';
+  ctx.beginPath();ctx.arc(px+17,py-26+bob,4.5,0,7);ctx.fill();}
+ ctx.strokeStyle=u.side==='player'?'#7ab8ff':'#ff7a5c';ctx.lineWidth=2.4;
+ ctx.beginPath();ctx.ellipse(px,py+22,19,6,0,0,7);ctx.stroke();ctx.lineWidth=1;
+ ctx.fillStyle='rgba(0,0,0,.65)';ctx.fillRect(px-20,py-40+bob,40,7);
+ ctx.fillStyle=u.hp/u.maxhp>.45?'#69d66f':u.hp/u.maxhp>.22?'#e8c84a':'#e05252';
+ ctx.fillRect(px-19,py-39+bob,38*Math.max(0,u.hp/u.maxhp),5);
+ text(u.hp+'',px,py-36.5+bob,8,'#fff','center','bold');
+ text(u.name.split(' ')[0],px,py+30,10,'rgba(255,246,218,.92)','center','bold');
+ if(selected===u){ctx.strokeStyle='#ffd95e';ctx.lineWidth=3;
+  ctx.strokeRect(BX+u.x*T+2,BY+u.y*T+2,T-4,T-4);ctx.lineWidth=1;}}
+function draw(){
+ ctx.fillStyle='#191410';ctx.fillRect(0,0,W,H);
+ const sky=ctx.createLinearGradient(0,0,0,92);sky.addColorStop(0,'#2b1d16');sky.addColorStop(1,'#4a2c1c');
+ ctx.fillStyle=sky;ctx.fillRect(0,0,W,84);
+ text('⚑ BANNERFALL',24,34,34,'#f3dfae','left','bold');
+ text('Chapter I · The Sunken Vale — rout the Raven host',26,64,16,'#d9c49a');
+ text('TURN '+turn,1256,30,24,'#ffd95e','right','bold');
+ text(phase==='player'?'Your phase':'Enemy phase',1256,58,16,phase==='player'?'#9fd0ff':'#ff9a7a','right');
+ ctx.fillStyle='#241a12';rr(BX-8,BY-8,COLS*T+16,ROWS*T+16,10);ctx.fill();
+ for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)drawTile(x,y);
+ if(selected&&phase==='player'){
+  if(!selected.moved)for(const k of reachable(selected).keys()){const[x,y]=k.split(',').map(Number);
+   ctx.fillStyle='rgba(90,170,255,.34)';ctx.fillRect(BX+x*T+2,BY+y*T+2,T-4,T-4);}
+  for(const v of targetsFrom(selected,selected.x,selected.y)){
+   ctx.fillStyle='rgba(255,70,50,.38)';ctx.fillRect(BX+v.x*T+2,BY+v.y*T+2,T-4,T-4);
+   ctx.strokeStyle='#ff5040';ctx.lineWidth=2.4;ctx.strokeRect(BX+v.x*T+3,BY+v.y*T+3,T-6,T-6);ctx.lineWidth=1;}
+  if(abilityMode)for(const v of units.filter(v=>v.alive&&v.side==='player'&&dist(selected,v)<=2)){
+   ctx.fillStyle='rgba(110,255,140,.35)';ctx.fillRect(BX+v.x*T+2,BY+v.y*T+2,T-4,T-4);}}
+ if(hover){ctx.strokeStyle='rgba(255,255,255,.8)';ctx.strokeRect(BX+hover.x*T+1,BY+hover.y*T+1,T-2,T-2);}
+ ctx.strokeStyle='rgba(255,217,94,.55)';ctx.strokeRect(BX+cursor.x*T+4,BY+cursor.y*T+4,T-8,T-8);
+ for(const u of units.filter(u=>u.alive).sort((a,b)=>a.y-b.y))drawUnit(u);
+ for(const p of particles){ctx.globalAlpha=1-p.t/46;ctx.fillStyle=p.col;
+  ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,7);ctx.fill();}
+ ctx.globalAlpha=1;
+ for(const f of floaters){ctx.globalAlpha=1-f.t/70;text(f.text,f.x,f.y-f.t*.7,19,f.col,'center','bold');}
+ ctx.globalAlpha=1;
+ drawPanel();drawLog();
+ if(banner){ctx.globalAlpha=Math.min(1,2.2-banner.t/40);
+  ctx.fillStyle='rgba(16,10,6,.78)';ctx.fillRect(0,352,W,76);
+  text(banner.text,W/2,390,42,'#ffd95e','center','bold');ctx.globalAlpha=1;}
+ if(gameOver)drawEnd();}
+function drawPanel(){
+ const px=816;ctx.fillStyle='#221910';rr(px,92,440,576,10);ctx.fill();
+ ctx.strokeStyle='#6b4e2a';rr(px,92,440,576,10);ctx.stroke();
+ text('TURN ORDER',px+18,116,15,'#c9a86a','left','bold');
+ const order=units.filter(u=>u.alive).sort((a,b)=>b.spd-a.spd);
+ order.forEach((u,i)=>{const x=px+18+(i%6)*70,y=142+Math.floor(i/6)*34;
+  ctx.fillStyle=u.side==='player'?'#244a7d':'#6e2f26';rr(x,y-13,62,26,6);ctx.fill();
+  if(u.acted){ctx.fillStyle='rgba(0,0,0,.45)';rr(x,y-13,62,26,6);ctx.fill();}
+  text(CLASSES[u.cls].icon+' '+u.name.split(' ')[0].slice(0,6),x+31,y,11,'#fff','center','bold');});
+ const focus=selected||(hover&&at(hover.x,hover.y))||units.find(u=>u.alive&&u.side==='player'&&!u.acted);
+ let y=228;
+ if(focus){const c=CLASSES[focus.cls];
+  ctx.fillStyle=focus.side==='player'?'#1d3350':'#4a211b';rr(px+16,y-22,408,118,10);ctx.fill();
+  text(focus.name+'  ·  Lv '+focus.lv+' '+focus.cls,px+32,y,23,'#fff6da','left','bold');
+  text(c.desc,px+32,y+28,15,'#d9c49a');
+  text('HP '+focus.hp+'/'+focus.maxhp+'   ATK '+focus.atk+'   DEF '+focus.def+'   SPD '+focus.spd,px+32,y+54,17,'#fff');
+  text('Move '+focus.move+'   Range '+(focus.min===focus.max?focus.min:focus.min+'–'+focus.max)+
+   '   XP '+focus.xp+'/30'+(focus.acted?'   · acted':''),px+32,y+78,15,'#cfe0f2');
+  y+=118;}
+ const foe=hover&&at(hover.x,hover.y);
+ if(selected&&foe&&foe.side==='enemy'&&targetsFrom(selected,selected.x,selected.y).includes(foe)){
+  const f=forecast(selected,foe);
+  ctx.fillStyle='#3a1d16';rr(px+16,y-20,408,86,10);ctx.fill();
+  text('⚔ FORECAST',px+32,y,16,'#ffb05c','left','bold');
+  text(selected.name+' deals '+f.dmg+' · '+f.hit+'% hit · '+f.crit+'% crit',px+32,y+26,17,'#fff');
+  text(f.cdmg?foe.name+' counters '+f.cdmg+' · '+f.chit+'%':'No counterattack',px+32,y+50,16,'#ffb8a8');
+  y+=96;}
+ else if(hover){const t=terr(hover.x,hover.y);
+  text(t.name+' — DEF +'+t.def+' · avoid +'+t.avo+'%'+(t.cost>20?' · impassable':' · move cost '+t.cost),
+   px+18,y+4,16,'#d9c49a');y+=34;}
+ text('FIELD NOTES',px+18,420,15,'#c9a86a','left','bold');
+ text('🌲 Pinewood  DEF+1 · avoid+15% · cost 2',px+18,442,15,'#d9c49a');
+ text('⛰ Highland  DEF+1 · avoid+10% · cost 2',px+18,464,15,'#d9c49a');
+ text('🏰 Raven Fort  DEF+2 · avoid+20%',px+18,486,15,'#d9c49a');
+ text('🏠 Village  mends +6 HP each turn',px+18,508,15,'#d9c49a');
+ text('Objective: defeat all 6 Raven units.',px+18,540,16,'#f3dfae');
+ text('Rowan falls = defeat · forest/hill/fort defend',px+18,564,14,'#bfae8e');
+ if(selected&&selected.cls==='Cleric'&&!selected.acted){
+  ctx.fillStyle=abilityMode?'#3e7d46':'#2c5c33';rr(px,596,440,40,8);ctx.fill();
+  text('✚ MEND an ally (click, then ally)',px+220,616,17,'#fff','center','bold');}
+ ctx.fillStyle='#3a2c1c';rr(px,640,176,48,8);ctx.fill();
+ text('Wait',px+88,664,18,selected?'#fff':'#8a7c64','center','bold');
+ ctx.fillStyle=phase==='player'?'#8e2f26':'#4a3428';rr(1000,640,256,48,8);ctx.fill();
+ text('END TURN  (E)',1128,664,19,'#fff','center','bold');}
+function drawLog(){
+ ctx.fillStyle='#1d150e';rr(24,684,1232,96,10);ctx.fill();ctx.strokeStyle='#4a3822';rr(24,684,1232,96,10);ctx.stroke();
+ const tail=log.slice(-4);
+ tail.forEach((s,i)=>text(s,44,706+i*20,16,i===tail.length-1?'#f3dfae':'#bfae8e'));
+ text('Click unit → lit tile → red foe · Tab next · arrows+Enter · E end turn',1236,706,14,'#8a7c64','right');
+ text('Enemies left: '+units.filter(u=>u.alive&&u.side==='enemy').length+
+  ' · Kills '+stats.kills+' · Damage dealt '+stats.dealt,1236,756,15,'#d9c49a','right');}
+function drawEnd(){
+ ctx.fillStyle='rgba(12,8,5,.72)';ctx.fillRect(0,0,W,H);
+ ctx.fillStyle='#2b1d12';rr(340,190,600,400,18);ctx.fill();ctx.strokeStyle='#c9a86a';rr(340,190,600,400,18);ctx.stroke();
+ text(gameOver.win?'⚑ VICTORY':'DEFEAT',640,268,58,gameOver.win?'#ffd95e':'#ff7a5c','center','bold');
+ text(gameOver.win?'The Raven banner falls over the Sunken Vale.':'The vale is lost — rally and try again.',
+  640,322,19,'#f3dfae','center');
+ const alive=units.filter(u=>u.alive&&u.side==='player').length;
+ const grade=gameOver.win?(alive>=5&&turn<=6?'S':alive>=4?'A':alive>=3?'B':'C'):'—';
+ text('Turns '+turn+' · Survivors '+alive+'/5 · Kills '+stats.kills,640,378,20,'#fff','center');
+ text('Damage dealt '+stats.dealt+' · taken '+stats.taken+' · healed '+stats.healed,640,412,18,'#d9c49a','center');
+ text('TACTICIAN GRADE  '+grade,640,468,30,'#ffd95e','center','bold');
+ text('Click anywhere to play again',640,532,16,'#bfae8e','center');}
+function stage(name){
+ setup();
+ if(name==='cover'){turn=3;
+  const pos={Rowan:[4,4],Sera:[4,2],Mira:[3,6],Tomas:[3,7],Bryn:[5,5],Garr:[6,3],Vex:[9,5],Morra:[9,1],Husk:[7,6],Pike:[9,7]};
+  for(const u of units)if(pos[u.name]){u.x=pos[u.name][0];u.y=pos[u.name][1];}
+  units.find(u=>u.name==='Garr').hp=14;units.find(u=>u.name==='Rowan').hp=21;
+  selected=units.find(u=>u.name==='Sera');hover={x:6,y:3};cursor={x:4,y:2};
+  log=['Turn 3 — Sera draws on Garr on the highland.','Highland: DEF +1, avoid +10%.','Forecast: 6 damage · 82% hit · no counter.','Bryn waits by the bridge.'];}
+ if(name==='spell'){turn=4;
+  const pos={Rowan:[6,4],Sera:[5,2],Mira:[7,5],Tomas:[4,7],Bryn:[7,4],Garr:[8,4],Vex:[9,5],Morra:[9,3],Husk:[8,6],Pike:[10,7]};
+  for(const u of units)if(pos[u.name]){u.x=pos[u.name][0];u.y=pos[u.name][1];}
+  selected=units.find(u=>u.name==='Mira');hover={x:8,y:6};
+  burst(8,6,'#ffb05c',46);burst(8,5,'#ff7a5c',24);
+  floaters.push({x:BX+8*T+32,y:BY+6*T+6,text:'CRIT -16',col:'#ffd95e',t:8});
+  floaters.push({x:BX+8*T+32,y:BY+5*T+6,text:'-3 splash',col:'#ffb05c',t:14});
+  log=['Mira looses emberfire across the bridge!','Splash scorches the next rank.','Husk is badly burned.','Lord Raven holds the fort.'];}
+ if(name==='enemy'){turn=5;phase='enemy';banner={text:'ENEMY PHASE',t:18};
+  const pos={Rowan:[7,4],Sera:[6,2],Mira:[6,6],Tomas:[5,7],Bryn:[8,4],Garr:[9,3],Vex:[10,5],Morra:[9,2],Husk:[9,6],Pike:[10,7]};
+  for(const u of units)if(pos[u.name]){u.x=pos[u.name][0];u.y=pos[u.name][1];}
+  units.find(u=>u.name==='Bryn').hp=15;units.find(u=>u.name==='Husk').hp=8;
+  log=['The Raven host counterattacks at the bridge.','Bryn holds the crossing.','Tomas readies a mend.','Hold one more turn.'];}
+ if(name==='victory'){turn=6;stats={dealt:118,taken:43,kills:6,healed:19};
+  for(const u of units)if(u.side==='enemy')u.alive=false;
+  const pos={Rowan:[10,3],Sera:[8,2],Mira:[8,5],Tomas:[7,6],Bryn:[10,5]};
+  for(const u of units)if(pos[u.name]){u.x=pos[u.name][0];u.y=pos[u.name][1];}
+  units.find(u=>u.name==='Rowan').hp=19;gameOver={win:true};
+  log=['Lord Raven falls. The vale is free.'];}
+ draw();}
+window.__autopilot=function(){
+ setup();let guard=0;
+ while(!gameOver&&guard++<40){
+  for(const u of units.filter(u=>u.alive&&u.side==='player')){
+   if(gameOver)break;const foes=units.filter(v=>v.alive&&v.side==='enemy');if(!foes.length)break;
+   if(u.cls==='Cleric'){const hurt=units.filter(v=>v.alive&&v.side==='player'&&v.hp<v.maxhp-4)
+     .sort((a,b)=>a.hp-b.hp)[0];
+    if(hurt&&dist(u,hurt)<=2){heal(u,hurt);continue;}}
+   const reach=reachable(u);let best=null;
+   for(const k of reach.keys()){const[x,y]=k.split(',').map(Number);
+    for(const f of foes){const d=Math.abs(f.x-x)+Math.abs(f.y-y);
+     const can=d>=u.min&&d<=u.max;
+     const score=(can?1000:0)-d*10+terr(x,y).def*6-f.hp;
+     if(!best||score>best.score)best={x,y,f,score,can};}}
+   if(best){u.x=best.x;u.y=best.y;u.moved=true;if(best.can&&best.f.alive)attack(u,best.f);}
+   u.acted=true;checkEnd();}
+  if(gameOver)break;
+  for(const e of units.filter(u=>u.alive&&u.side==='enemy')){
+   if(gameOver)break;const prey=units.filter(u=>u.alive&&u.side==='player');if(!prey.length)break;
+   const reach=reachable(e);let best=null;
+   for(const k of reach.keys()){const[x,y]=k.split(',').map(Number);
+    for(const p of prey){const d=Math.abs(p.x-x)+Math.abs(p.y-y);
+     const can=d>=e.min&&d<=e.max;
+     const score=(can?1000:0)-d*10+terr(x,y).def*6-p.hp;
+     if(!best||score>best.score)best={x,y,p,score,can};}}
+   if(best){e.x=best.x;e.y=best.y;e.moved=true;if(best.can&&best.p.alive)attack(e,best.p);}
+   e.acted=true;checkEnd();}
+  turn++;for(const u of units){u.acted=false;u.moved=false;}}
+ const r={win:!!(gameOver&&gameOver.win),turns:turn,kills:stats.kills,dealt:stats.dealt,
+  taken:stats.taken,healed:stats.healed,
+  survivors:units.filter(u=>u.alive&&u.side==='player').map(u=>u.name+' '+u.hp+'/'+u.maxhp)};
+ setup();draw();return r;};
+const q=new URLSearchParams(location.search);
+setup();
+if(q.get('shot'))stage(q.get('shot'));else draw();
+setInterval(()=>{time+=50;
+ for(const f of floaters)f.t++;floaters=floaters.filter(f=>f.t<70);
+ for(const p of particles){p.t++;p.x+=p.vx;p.y+=p.vy;p.vy+=.12;}
+ particles=particles.filter(p=>p.t<46);
+ if(banner){banner.t++;if(banner.t>90)banner=null;}
+ if(!q.get('shot')||particles.length||floaters.length)draw();},50);
+</script></body></html>
